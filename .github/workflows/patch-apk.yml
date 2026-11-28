@@ -1,0 +1,357 @@
+name: Patch APK (remove SDKs de anuncio/rastreamento)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_path:
+        description: "Caminho do APK ORIGINAL dentro do repositório (vazio = primeiro .apk encontrado)"
+        required: false
+        default: ""
+  push:
+    paths:
+      - "apk/**"
+      - ".github/workflows/patch-apk.yml"
+
+env:
+  APKTOOL_VERSION: "2.10.0"
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Localizar o APK original
+        run: |
+          APK="${{ github.event.inputs.apk_path }}"
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            APK="$(find . -type f -iname '*.apk' -not -path './.git/*' -not -path './out/*' | head -n1)"
+          fi
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "Nenhum APK encontrado. Arquivos presentes:"
+            find . -type f -not -path './.git/*' | head -n 50
+            exit 1
+          fi
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          echo "Usando: $APK"
+          sha256sum "$APK"
+
+      - name: Instalar apktool
+        run: |
+          mkdir -p tools
+          curl -fsSL -o tools/apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+
+      - name: Decompilar (apktool)
+        run: java -jar tools/apktool.jar d -f "$APK" -o out/src
+
+      - name: Aplicar patch (smali + manifesto)
+        run: |
+          python3 - <<'PY'
+          import re, sys, shutil, glob, os
+          import xml.etree.ElementTree as ET
+
+          SRC = "out/src"
+          ANDROID = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ANDROID)
+          NAME = "{%s}name" % ANDROID
+
+          # ---------- 1) smali: remover as chamadas aos SDKs no Setting.onCreate ----------
+          setting = os.path.join(SRC, "smali/com/calsto/statusbar/ics/Setting.smali")
+          s = open(setting, encoding="utf-8").read()
+
+          p_init = re.compile(
+              r"[ \t]*new-instance v1, Lcom/calsto/statusbar/ics/Setting\$3;\s*"
+              r"invoke-direct \{v1, p0\}, Lcom/calsto/statusbar/ics/Setting\$3;-><init>\(Lcom/calsto/statusbar/ics/Setting;\)V\s*"
+              r"invoke-static \{p0, v1\}, Lcom/analitics/api/AppwizSDK;->init\(Landroid/content/Context;Lcom/analitics/api/OnEulaScreenClosedHandler;\)V\s*")
+          p_box = re.compile(
+              r"[ \t]*invoke-static \{p0\}, Lcom/searchboxsdk/android/StartAppSearch;->showSearchBox\(Landroid/app/Activity;\)V\s*")
+          s, n1 = p_init.subn("", s)
+          s, n2 = p_box.subn("", s)
+          print("AppwizSDK.init removido:", n1, "| showSearchBox removido:", n2)
+          if (n1, n2) != (1, 1):
+              sys.exit("ERRO: padrao do smali nao encontrado exatamente 1 vez. APK diferente do analisado?")
+          open(setting, "w", encoding="utf-8").write(s)
+
+          # ---------- 2) apagar o codigo dos SDKs ----------
+          dead = ["com/analitics", "com/startapp", "com/searchboxsdk", "com/appwiz", "com/widdit"]
+          for d in glob.glob(os.path.join(SRC, "smali*")):
+              for p in dead:
+                  shutil.rmtree(os.path.join(d, p), ignore_errors=True)
+          # a classe anonima que herdava do SDK agora nao e usada por ninguem
+          for f in glob.glob(os.path.join(SRC, "smali*/com/calsto/statusbar/ics/Setting$3.smali")):
+              os.remove(f)
+
+          # seguranca: nada pode continuar referenciando o codigo removido
+          pat = re.compile(r"L(com/analitics|com/startapp|com/searchboxsdk|com/appwiz|com/widdit)/")
+          bad = []
+          for d in glob.glob(os.path.join(SRC, "smali*")):
+              for root, _, files in os.walk(d):
+                  for f in files:
+                      path = os.path.join(root, f)
+                      for i, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
+                          if pat.search(line):
+                              bad.append("%s:%d: %s" % (path, i, line.strip()))
+          if bad:
+              print("\n".join(bad[:30]))
+              sys.exit("ERRO: ainda ha referencias ao codigo removido; abortando para nao gerar APK que trava.")
+          print("Nenhuma referencia restante aos SDKs removidos.")
+
+          # ---------- 3) manifesto ----------
+          # Permissoes que o codigo do app realmente usa:
+          #  SYSTEM_ALERT_WINDOW (overlay type 2006), ACCESS_WIFI_STATE (WifiManager),
+          #  ACCESS_NETWORK_STATE (ConnectivityManager), READ_PHONE_STATE (PhoneStateListener),
+          #  GET_TASKS (ActivityManager.getRunningTasks)
+          KEEP = {
+              "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.READ_PHONE_STATE",
+              "android.permission.GET_TASKS",
+          }
+          BAD_COMP = ("com.startapp.", "com.analitics.", "com.searchboxsdk.", "com.appwiz.", "com.widdit.")
+
+          mpath = os.path.join(SRC, "AndroidManifest.xml")
+          tree = ET.parse(mpath)
+          root = tree.getroot()
+
+          seen, removed_perms = set(), []
+          for el in list(root.findall("uses-permission")):
+              n = el.get(NAME)
+              if n not in KEEP or n in seen:
+                  root.remove(el); removed_perms.append(n)
+              else:
+                  seen.add(n)
+
+          app = root.find("application")
+          removed_comp = []
+          for el in list(app):
+              n = el.get(NAME) or ""
+              if el.tag in ("activity", "service", "receiver", "provider") and n.startswith(BAD_COMP):
+                  app.remove(el); removed_comp.append("%s %s" % (el.tag, n))
+              elif el.tag == "meta-data" and (n.startswith("com.startapp.") or n == "appwiz_app_id"):
+                  app.remove(el); removed_comp.append("meta-data %s" % n)
+
+          tree.write(mpath, encoding="utf-8", xml_declaration=True)
+
+          print("\nPermissoes mantidas:", sorted(seen))
+          print("Permissoes removidas (%d, incluindo duplicadas):" % len(removed_perms))
+          for x in removed_perms: print("  -", x)
+          print("Componentes removidos:")
+          for x in removed_comp: print("  -", x)
+          if seen != KEEP:
+              sys.exit("ERRO: faltou alguma permissao esperada: %s" % (KEEP - seen))
+          PY
+
+      - name: Adicionar idioma portugues (pt-BR e pt-PT)
+        run: |
+          python3 - <<'PY'
+          import re, sys, os, glob
+
+          SRC = "out/src"
+          PKG = "Lcom/calsto/statusbar/ics/"
+
+          # ---------------- Traducoes EN -> PT (vale para pt-BR e pt-PT) ----------------
+          T = {
+           "Click on an app below to add it to the notification ignore list. These ignored apps will have all incoming notifications ignored on the StatusBar.":
+             "Toque em um app abaixo para adicion\u00e1-lo \u00e0 lista de notifica\u00e7\u00f5es ignoradas. Os apps ignorados n\u00e3o ter\u00e3o nenhuma notifica\u00e7\u00e3o exibida na barra de status.",
+           "StatusBar": "Barra de Status",
+           "General": "Geral",
+           "Content": "Conte\u00fado",
+           "Popups": "Pop-ups",
+           "Accessibility Settings": "Configura\u00e7\u00f5es de Acessibilidade",
+           "Accessibility": "Acessibilidade",
+           "StatusBar Content": "Conte\u00fado da Barra de Status",
+           "Digital Clock": "Rel\u00f3gio Digital",
+           "Show the ICS styled digital clock on the StatusBar": "Mostrar o rel\u00f3gio digital estilo ICS na barra de status",
+           "Battery Indicator": "Indicador de Bateria",
+           "Show the battery indicator on the StatusBar": "Mostrar o indicador de bateria na barra de status",
+           "Battery Percentage": "Porcentagem da Bateria",
+           "Show the battery percentage text on the StatusBar": "Mostrar a porcentagem da bateria em texto na barra de status",
+           "Network Indicator": "Indicador de Rede",
+           "Show the Network indicator on the StatusBar": "Mostrar o indicador de rede na barra de status",
+           "Network Type": "Tipo de Rede",
+           "Show the network type on the StatusBar": "Mostrar o tipo de rede na barra de status",
+           "WiFi Indicator": "Indicador de Wi-Fi",
+           "Show the wifi indicator on the StatusBar": "Mostrar o indicador de Wi-Fi na barra de status",
+           "Notifications": "Notifica\u00e7\u00f5es",
+           "Show global notifications on the StatusBar": "Mostrar notifica\u00e7\u00f5es globais na barra de status",
+           "Notification Counters": "Contadores de Notifica\u00e7\u00f5es",
+           "Show the notification counters on notifications with multiple notices": "Mostrar contadores em notifica\u00e7\u00f5es com v\u00e1rios avisos",
+           "Ignored Apps List": "Lista de Apps Ignorados",
+           "Choose": "Escolher",
+           "Remove": "Remover",
+          }
+          # textos que aparecem so no codigo (smali)
+          CODE = {
+           " has been added to the notification ignore list.": " foi adicionado \u00e0 lista de notifica\u00e7\u00f5es ignoradas.",
+           "Accessibility is required to get global notifications for all incoming applications! You must manually enable this control through the settings. Accessibility control is currently disabled!":
+             "A acessibilidade \u00e9 necess\u00e1ria para receber as notifica\u00e7\u00f5es globais de todos os aplicativos! Voc\u00ea precisa ativar esse controle manualmente nas configura\u00e7\u00f5es. O controle de acessibilidade est\u00e1 desativado no momento!",
+           "WARNING!": "ATEN\u00c7\u00c3O!",
+           " may force this status bar to improperly shutdown and cause future issues. Please do not use a task killer while running this status bar and do not kill this status bar. Please exlude this status bar from your task killer before running.":
+             " pode for\u00e7ar esta barra de status a encerrar de forma incorreta e causar problemas futuros. N\u00e3o use um task killer enquanto esta barra de status estiver em execu\u00e7\u00e3o e n\u00e3o encerre esta barra de status. Exclua esta barra de status do seu task killer antes de execut\u00e1-la.",
+           "CAUTION!": "CUIDADO!",
+           "Please exclude this status bar from any task killer. Killing or forcing this app to close will cause problems and it will not work properly!":
+             "Exclua esta barra de status de qualquer task killer. Encerrar ou for\u00e7ar o fechamento deste app causar\u00e1 problemas e ele n\u00e3o funcionar\u00e1 corretamente!",
+           "Remove ": "Remover ",
+           " from notification ignore list?": " da lista de notifica\u00e7\u00f5es ignoradas?",
+           "Yes": "Sim",
+           "No": "N\u00e3o",
+          }
+          APP_NAME_PT = "Barra de Status ICS 4.0"
+          ACC_DESC_PT = ("Esta barra de status precisa da permiss\u00e3o de acessibilidade para acessar todas as notifica\u00e7\u00f5es recebidas. "
+            "Isso \u00e9 necess\u00e1rio para exibir qualquer notifica\u00e7\u00e3o na barra de status. Se voc\u00ea recusar, n\u00e3o ser\u00e1 poss\u00edvel "
+            "receber notifica\u00e7\u00f5es globais na barra de status. Para mais informa\u00e7\u00f5es ou d\u00favidas sobre o controle de acessibilidade, "
+            "entre em contato: support@syndicateapps.com.")
+
+          def xml_esc(s):
+              return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                       .replace("'", "\\'").replace('"', '\\"'))
+          def smali_esc(s):
+              out = []
+              for ch in s:
+                  o = ord(ch)
+                  if ch == "\\": out.append("\\\\")
+                  elif ch == '"': out.append('\\"')
+                  elif ch == "\n": out.append("\\n")
+                  elif o > 126: out.append("\\u%04x" % o)
+                  else: out.append(ch)
+              return "".join(out)
+
+          # ---------------- 1) layouts: texto fixo -> @string ----------------
+          names, entries = {}, []   # en -> nome ; lista (nome, en, pt)
+          def name_for(en):
+              if en in names: return names[en]
+              base = "i18n_" + re.sub(r"[^a-z0-9]+", "_", en.lower()).strip("_")[:36]
+              n, k = base, 2
+              while n in names.values():
+                  n = "%s_%d" % (base, k); k += 1
+              names[en] = n; entries.append((n, en, T[en]))
+              return n
+
+          unknown = []
+          changed = 0
+          for f in sorted(glob.glob(os.path.join(SRC, "res/layout*/*.xml"))):
+              t = open(f, encoding="utf-8").read()
+              def sub(m):
+                  global changed
+                  val = m.group(2)
+                  if not val.strip() or re.fullmatch(r"[\d\s%:.\-]*", val):
+                      return m.group(0)
+                  if val not in T:
+                      unknown.append("%s: %r" % (os.path.basename(f), val)); return m.group(0)
+                  changed += 1
+                  return '%s="@string/%s"' % (m.group(1), name_for(val))
+              t2 = re.sub(r'(android:(?:text|hint|contentDescription))="([^"@][^"]*)"', sub, t)
+              if t2 != t: open(f, "w", encoding="utf-8").write(t2)
+          if unknown:
+              print("\n".join(unknown)); sys.exit("ERRO: texto de layout sem traducao (acima).")
+          print("Textos de layout convertidos:", changed, "| strings novas:", len(entries))
+
+          # ---------------- 2) values (EN) e values-pt (PT) ----------------
+          vp = os.path.join(SRC, "res/values/strings.xml")
+          v = open(vp, encoding="utf-8").read()
+          add = "".join('    <string name="%s">%s</string>\n' % (n, xml_esc(en)) for n, en, _ in entries)
+          assert "</resources>" in v
+          open(vp, "w", encoding="utf-8").write(v.replace("</resources>", add + "</resources>"))
+
+          os.makedirs(os.path.join(SRC, "res/values-pt"), exist_ok=True)
+          pt = ['<?xml version="1.0" encoding="utf-8"?>', "<resources>",
+                '    <string name="app_name">%s</string>' % xml_esc(APP_NAME_PT),
+                '    <string name="accessibility_description">%s</string>' % xml_esc(ACC_DESC_PT)]
+          pt += ['    <string name="%s">%s</string>' % (n, xml_esc(p)) for n, _, p in entries]
+          pt.append("</resources>\n")
+          open(os.path.join(SRC, "res/values-pt/strings.xml"), "w", encoding="utf-8").write("\n".join(pt))
+
+          # ---------------- 3) smali: classe L10n + troca dos textos do codigo ----------------
+          lines = [".class public %sL10n;" % PKG, ".super Ljava/lang/Object;", ".source \"L10n.java\"", "",
+                   ".field private static final MAP:Ljava/util/HashMap;", "",
+                   ".method static constructor <clinit>()V", "    .locals 3", "",
+                   "    new-instance v0, Ljava/util/HashMap;",
+                   "    invoke-direct {v0}, Ljava/util/HashMap;-><init>()V",
+                   "    sput-object v0, %sL10n;->MAP:Ljava/util/HashMap;" % PKG, ""]
+          for en, p in CODE.items():
+              lines += ['    const-string v1, "%s"' % smali_esc(en),
+                        '    const-string v2, "%s"' % smali_esc(p),
+                        "    invoke-virtual {v0, v1, v2}, Ljava/util/HashMap;->put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", ""]
+          lines += ["    return-void", ".end method", "",
+            ".method public static t(Ljava/lang/String;)Ljava/lang/String;", "    .locals 2", "",
+            "    invoke-static {}, Ljava/util/Locale;->getDefault()Ljava/util/Locale;",
+            "    move-result-object v0",
+            "    invoke-virtual {v0}, Ljava/util/Locale;->getLanguage()Ljava/lang/String;",
+            "    move-result-object v0",
+            '    const-string v1, "pt"',
+            "    invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z",
+            "    move-result v0", "    if-eqz v0, :orig", "",
+            "    sget-object v0, %sL10n;->MAP:Ljava/util/HashMap;" % PKG,
+            "    invoke-virtual {v0, p0}, Ljava/util/HashMap;->get(Ljava/lang/Object;)Ljava/lang/Object;",
+            "    move-result-object v0", "    check-cast v0, Ljava/lang/String;", "    if-eqz v0, :orig", "",
+            "    return-object v0", "", "    :orig", "    return-object p0", ".end method", ""]
+          sdir = os.path.join(SRC, "smali/com/calsto/statusbar/ics")
+          open(os.path.join(sdir, "L10n.smali"), "w", encoding="utf-8").write("\n".join(lines))
+
+          found = {k: 0 for k in CODE}
+          rx = re.compile(r'^([ \t]*)const-string(?:/jumbo)? ([vp]\d+), "((?:[^"\\]|\\.)*)"[ \t]*$', re.M)
+          for f in glob.glob(os.path.join(sdir, "Setting*.smali")) + glob.glob(os.path.join(sdir, "Launchalot*.smali")):
+              s = open(f, encoding="utf-8").read()
+              def wrap(m):
+                  lit = m.group(3)
+                  for en in CODE:
+                      if lit == smali_esc(en) or lit == en:
+                          found[en] += 1
+                          ind, reg = m.group(1), m.group(2)
+                          return (m.group(0) + "\n\n" + ind + "invoke-static/range {%s .. %s}, %sL10n;->t(Ljava/lang/String;)Ljava/lang/String;\n\n" % (reg, reg, PKG)
+                                  + ind + "move-result-object %s" % reg)
+                  return m.group(0)
+              s2 = rx.sub(wrap, s)
+              if s2 != s: open(f, "w", encoding="utf-8").write(s2)
+          missing = [k for k, n in found.items() if n == 0]
+          if missing:
+              print(missing); sys.exit("ERRO: texto do codigo nao encontrado no smali (acima).")
+          print("Textos de codigo traduziveis:", {k[:28]: n for k, n in found.items()})
+          PY
+
+      - name: Mostrar manifesto final
+        run: cat out/src/AndroidManifest.xml
+
+      - name: Recompilar (apktool)
+        run: java -jar tools/apktool.jar b out/src -o out/unsigned.apk
+
+      - name: Alinhar e assinar (build-tools do runner)
+        run: |
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          echo "build-tools: $BT"
+          "$BT/zipalign" -f -p 4 out/unsigned.apk out/aligned.apk
+          keytool -genkeypair -keystore out/ks.jks -storepass changeit -keypass changeit \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Local Resign, O=Personal"
+          "$BT/apksigner" sign --ks out/ks.jks --ks-pass pass:changeit --key-pass pass:changeit \
+            --out out/statusbar-clean.apk out/aligned.apk
+          "$BT/apksigner" verify -v out/statusbar-clean.apk
+          sha256sum out/statusbar-clean.apk
+          ls -lh out/statusbar-clean.apk
+
+      - name: Conferir que o APK final nao tem os SDKs
+        run: |
+          mkdir -p out/check && cd out/check && unzip -q ../statusbar-clean.apk classes.dex
+          for k in androidhomebase appwiz.com startappexchange ad-market search-results DexClassLoader; do
+            printf "%-22s " "$k"; (grep -a -c "$k" classes.dex || true)
+          done
+          echo "--- idioma portugues no APK final:"
+          unzip -q -o ../statusbar-clean.apk resources.arsc
+          python3 - <<'PY'
+          d = open("resources.arsc", "rb").read()
+          alvo = "Barra de Status"
+          print("resources.arsc contem '%s':" % alvo, alvo.encode("utf-8") in d or alvo.encode("utf-16-le") in d)
+          print("classes.dex contem L10n:", b"L10n" in open("classes.dex", "rb").read())
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: statusbar-clean
+          path: out/statusbar-clean.apk
+          retention-days: 14
