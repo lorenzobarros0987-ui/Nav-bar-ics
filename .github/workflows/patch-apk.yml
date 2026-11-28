@@ -423,6 +423,23 @@ jobs:
               :done
               return-void
           .end method
+
+          # removeView que nao crasha se a view nunca foi anexada (bug do onDestroy).
+          .method public static safeRemove(Landroid/view/WindowManager;Landroid/view/View;)V
+              .locals 1
+
+              if-eqz p0, :end
+
+              if-eqz p1, :end
+
+              :try_start_0
+              invoke-interface {p0, p1}, Landroid/view/WindowManager;->removeView(Landroid/view/View;)V
+              :try_end_0
+              .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :end
+
+              :end
+              return-void
+          .end method
           """
           open(os.path.join(sdir, "Compat.smali"), "w", encoding="utf-8").write(COMPAT)
 
@@ -436,6 +453,17 @@ jobs:
                   open(f, "w", encoding="utf-8").write(s2)
                   total += n
           print("Tipo de janela 2006 trocado em", total, "lugar(es) (esperado: 6)")
+          rm = re.compile(r"invoke-(?:interface|virtual) \{([vp]\d+), ([vp]\d+)\}, Landroid/view/(?:WindowManager|ViewManager);->removeView\(Landroid/view/View;\)V")
+          nrm = 0
+          for f in glob.glob(os.path.join(sdir, "OverlayService*.smali")):
+              t = open(f, encoding="utf-8").read()
+              t2, k = rm.subn(r"invoke-static {\1, \2}, Lcom/calsto/statusbar/ics/Compat;->safeRemove(Landroid/view/WindowManager;Landroid/view/View;)V", t)
+              if k:
+                  open(f, "w", encoding="utf-8").write(t2)
+                  nrm += k
+          print("removeView protegido em", nrm, "lugar(es)")
+          if nrm == 0:
+              sys.exit("ERRO: removeView nao encontrado no OverlayService")
           if total == 0:
               sys.exit("ERRO: constante 0x7d6 nao encontrada no OverlayService")
 
