@@ -1,0 +1,118 @@
+name: Decompile APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_path:
+        description: "Caminho do APK dentro do repositório"
+        required: true
+        default: "apk/com_calsto_statusbar_ics1_2_1_3.apk"
+      fetch_remote_jar:
+        description: "Tentar baixar o bahamas_latest.jar remoto (só baixa, NUNCA executa)"
+        type: boolean
+        default: false
+  push:
+    paths:
+      - "apk/**.apk"
+
+env:
+  APKTOOL_VERSION: "2.10.0"
+  JADX_VERSION: "1.5.0"
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Definir caminho do APK
+        run: |
+          APK="${{ github.event.inputs.apk_path }}"
+          if [ -z "$APK" ]; then APK="$(ls apk/*.apk | head -n1)"; fi
+          test -f "$APK" || { echo "APK não encontrado: $APK"; exit 1; }
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          sha256sum "$APK"
+
+      - name: Instalar apktool e jadx
+        run: |
+          mkdir -p tools
+          curl -fsSL -o tools/apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          curl -fsSL -o tools/jadx.zip \
+            "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip"
+          unzip -q tools/jadx.zip -d tools/jadx
+
+      - name: apktool (manifesto, recursos, smali)
+        run: java -jar tools/apktool.jar d -f "$APK" -o out/apktool
+
+      - name: jadx (Java legível)
+        run: |
+          tools/jadx/bin/jadx --show-bad-code -d out/jadx "$APK" || true
+
+      - name: Relatório de triagem
+        run: |
+          mkdir -p out/report
+          R=out/report
+
+          sha256sum "$APK" > $R/hash.txt
+          unzip -l "$APK" > $R/conteudo_apk.txt
+
+          # Permissões e componentes (manifesto decodificado)
+          grep -E "uses-permission|<activity|<service|<receiver|<provider|meta-data" \
+            out/apktool/AndroidManifest.xml > $R/manifesto_componentes.txt || true
+
+          # URLs e domínios embutidos
+          grep -rhoE "https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+" out/apktool out/jadx 2>/dev/null \
+            | sort | uniq -c | sort -rn > $R/urls.txt || true
+
+          # Carregamento dinâmico de código, reflexão, execução de comandos, criptografia
+          grep -rnE "DexClassLoader|PathClassLoader|InMemoryDexClassLoader|loadClass|Class\.forName|Runtime\.getRuntime|ProcessBuilder|\.exec\(" \
+            out/jadx/sources 2>/dev/null > $R/codigo_dinamico_exec.txt || true
+
+          # Coleta de dados do aparelho
+          grep -rnE "getDeviceId|getSubscriberId|getLine1Number|getSimSerialNumber|ANDROID_ID|getMacAddress|getAccounts|getInstalledPackages|getInstalledApplications|getRunningTasks|TelephonyManager" \
+            out/jadx/sources 2>/dev/null > $R/coleta_dados.txt || true
+
+          # Rede e download
+          grep -rnE "HttpURLConnection|HttpClient|DefaultHttpClient|openConnection|DownloadManager|FileOutputStream" \
+            out/jadx/sources 2>/dev/null > $R/rede_download.txt || true
+
+          # Chaves, tokens e IDs
+          grep -rnEi "api[_-]?key|secret|token|password|passwd|app_?id|dev_?id" \
+            out/apktool/AndroidManifest.xml out/apktool/res/values out/jadx/sources 2>/dev/null > $R/chaves_ids.txt || true
+
+          # Estrutura de pacotes
+          find out/jadx/sources -type d 2>/dev/null | sed 's#out/jadx/sources/##' | sort > $R/pacotes.txt || true
+
+          # Arquivos suspeitos dentro do APK (jar, dex, so, bin)
+          unzip -Z1 "$APK" | grep -E "\.(jar|dex|so|bin|apk|zip)$" > $R/binarios_embutidos.txt || true
+
+          wc -l $R/*.txt
+
+      - name: (Opcional) baixar jar remoto, sem executar
+        if: ${{ github.event.inputs.fetch_remote_jar == 'true' }}
+        continue-on-error: true
+        run: |
+          mkdir -p out/remote
+          curl -fsSL --max-time 30 -o out/remote/bahamas_latest.jar \
+            "http://androidhomebase.com/update/bahamas_latest.jar" \
+            && sha256sum out/remote/bahamas_latest.jar \
+            && tools/jadx/bin/jadx -d out/remote/jadx out/remote/bahamas_latest.jar || echo "Jar remoto indisponível (servidor provavelmente fora do ar)."
+
+      - name: Empacotar resultado
+        run: |
+          cd out && zip -qr ../decompiled.zip . && cd ..
+          ls -lh decompiled.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: decompiled-apk
+          path: |
+            decompiled.zip
+            out/report/
+          retention-days: 14
