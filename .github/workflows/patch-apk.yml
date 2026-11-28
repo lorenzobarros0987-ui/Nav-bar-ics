@@ -355,6 +355,9 @@ jobs:
           .super Ljava/lang/Object;
           .source "Compat.java"
 
+          # densidade real da tela (o app original so conhece 120/160/240/320 dpi)
+          .field public static rawDpi:I
+
           # Android 8+ so aceita TYPE_APPLICATION_OVERLAY (2038); antes disso 2006.
           .method public static overlayType()I
               .locals 2
@@ -424,6 +427,60 @@ jobs:
               return-void
           .end method
 
+          .method public static normDpi(I)I
+              .locals 1
+
+              sput p0, Lcom/calsto/statusbar/ics/Compat;->rawDpi:I
+
+              const/16 v0, 0x8c
+
+              if-gt p0, v0, :n1
+
+              const/16 v0, 0x78
+
+              return v0
+
+              :n1
+              const/16 v0, 0xc8
+
+              if-gt p0, v0, :n2
+
+              const/16 v0, 0xa0
+
+              return v0
+
+              :n2
+              const/16 v0, 0x118
+
+              if-gt p0, v0, :n3
+
+              const/16 v0, 0xf0
+
+              return v0
+
+              :n3
+              const/16 v0, 0x140
+
+              return v0
+          .end method
+
+          # altura da barra = 25dp em pixels (19/25/38/50 nas densidades antigas, 56 em 360 dpi)
+          .method public static barHeight()I
+              .locals 2
+
+              sget v0, Lcom/calsto/statusbar/ics/Compat;->rawDpi:I
+
+              mul-int/lit8 v0, v0, 0x19
+
+              add-int/lit8 v0, v0, 0x50
+
+              const/16 v1, 0xa0
+
+              div-int/2addr v0, v1
+
+              return v0
+          .end method
+
           # removeView que nao crasha se a view nunca foi anexada (bug do onDestroy).
           .method public static safeRemove(Landroid/view/WindowManager;Landroid/view/View;)V
               .locals 1
@@ -444,6 +501,18 @@ jobs:
           open(os.path.join(sdir, "Compat.smali"), "w", encoding="utf-8").write(COMPAT)
 
           # ---------- 3) overlay: trocar o tipo de janela 2006 ----------
+          # ---------- 3a) densidade: aceitar qualquer dpi (ex.: 360) ----------
+          op = os.path.join(sdir, "OverlayService.smali")
+          t = open(op, encoding="utf-8").read()
+          dpi_rx = re.compile(r"^([ \t]*)iget (v\d+), (v\d+), Landroid/util/DisplayMetrics;->densityDpi:I[ \t]*$", re.M)
+          t, n_dpi = dpi_rx.subn(lambda m: m.group(0) + "\n\n%sinvoke-static {%s}, Lcom/calsto/statusbar/ics/Compat;->normDpi(I)I\n\n%smove-result %s" % (m.group(1), m.group(2), m.group(1), m.group(2)), t)
+          h_rx = re.compile(r"const/16 v3, 0x(?:13|19|26|32)(\s*\n)([ \t]*)const/16 v4, 0x7d6")
+          t, n_h = h_rx.subn(lambda m: "invoke-static {}, Lcom/calsto/statusbar/ics/Compat;->barHeight()I\n\n%smove-result v3%s%sconst/16 v4, 0x7d6" % (m.group(2), m.group(1), m.group(2)), t)
+          print("densidade normalizada:", n_dpi, "| altura da barra:", n_h, "(esperado: 1 e 4)")
+          if n_dpi != 1 or n_h != 4:
+              sys.exit("ERRO: padrao de densidade nao encontrado no OverlayService.onCreate")
+          open(op, "w", encoding="utf-8").write(t)
+
           rx = re.compile(r"^([ \t]*)const/16 (v\d+), 0x7d6[ \t]*$", re.M)
           total = 0
           for f in glob.glob(os.path.join(sdir, "OverlayService*.smali")):
