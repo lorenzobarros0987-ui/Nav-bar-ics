@@ -316,6 +316,141 @@ jobs:
           print("Textos de codigo traduziveis:", {k[:28]: n for k, n in found.items()})
           PY
 
+      - name: Corrigir Android moderno (acessibilidade + overlay)
+        run: |
+          python3 - <<'PY'
+          import re, sys, os, glob
+          import xml.etree.ElementTree as ET
+
+          SRC = "out/src"
+          A = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", A)
+          N = lambda k: "{%s}%s" % (A, k)
+
+          # ---------- 1) manifesto ----------
+          # Sem BIND_ACCESSIBILITY_SERVICE o Android nem lista o servico em
+          # Ajustes > Acessibilidade, entao nao da pra ativar a permissao.
+          mp = os.path.join(SRC, "AndroidManifest.xml")
+          tree = ET.parse(mp)
+          app = tree.getroot().find("application")
+          acc = 0
+          for el in app:
+              n = el.get(N("name")) or ""
+              if el.tag == "service" and n.endswith("NotificationServiceJB"):
+                  el.set(N("permission"), "android.permission.BIND_ACCESSIBILITY_SERVICE")
+                  el.set(N("exported"), "true")
+                  acc += 1
+              elif el.tag == "service" and n.endswith("OverlayService"):
+                  el.set(N("exported"), "false")
+              elif el.tag == "activity" and n.endswith(".Setting"):
+                  el.set(N("exported"), "true")
+          if acc != 1:
+              sys.exit("ERRO: servico de acessibilidade nao encontrado no manifesto")
+          tree.write(mp, encoding="utf-8", xml_declaration=True)
+          print("Manifesto: BIND_ACCESSIBILITY_SERVICE adicionado")
+
+          # ---------- 2) classe auxiliar Compat ----------
+          sdir = os.path.join(SRC, "smali/com/calsto/statusbar/ics")
+          COMPAT = """.class public Lcom/calsto/statusbar/ics/Compat;
+          .super Ljava/lang/Object;
+          .source "Compat.java"
+
+          # Android 8+ so aceita TYPE_APPLICATION_OVERLAY (2038); antes disso 2006.
+          .method public static overlayType()I
+              .locals 2
+
+              sget v0, Landroid/os/Build$VERSION;->SDK_INT:I
+
+              const/16 v1, 0x1a
+
+              if-lt v0, v1, :legacy
+
+              const/16 v0, 0x7f6
+
+              return v0
+
+              :legacy
+              const/16 v0, 0x7d6
+
+              return v0
+          .end method
+
+          # Android 6+: abre a tela de "sobrepor outros apps" se a permissao faltar.
+          .method public static ensureOverlay(Landroid/content/Context;)V
+              .locals 4
+
+              sget v0, Landroid/os/Build$VERSION;->SDK_INT:I
+
+              const/16 v1, 0x17
+
+              if-lt v0, v1, :done
+
+              :try_start_0
+              invoke-static {p0}, Landroid/provider/Settings;->canDrawOverlays(Landroid/content/Context;)Z
+
+              move-result v0
+
+              if-nez v0, :done
+
+              new-instance v0, Landroid/content/Intent;
+
+              const-string v1, "android.settings.action.MANAGE_OVERLAY_PERMISSION"
+
+              invoke-virtual {p0}, Landroid/content/Context;->getPackageName()Ljava/lang/String;
+
+              move-result-object v2
+
+              const-string v3, "package:"
+
+              invoke-virtual {v3, v2}, Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;
+
+              move-result-object v2
+
+              invoke-static {v2}, Landroid/net/Uri;->parse(Ljava/lang/String;)Landroid/net/Uri;
+
+              move-result-object v2
+
+              invoke-direct {v0, v1, v2}, Landroid/content/Intent;-><init>(Ljava/lang/String;Landroid/net/Uri;)V
+
+              const/high16 v1, 0x10000000
+
+              invoke-virtual {v0, v1}, Landroid/content/Intent;->addFlags(I)Landroid/content/Intent;
+
+              invoke-virtual {p0, v0}, Landroid/content/Context;->startActivity(Landroid/content/Intent;)V
+              :try_end_0
+              .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :done
+
+              :done
+              return-void
+          .end method
+          """
+          open(os.path.join(sdir, "Compat.smali"), "w", encoding="utf-8").write(COMPAT)
+
+          # ---------- 3) overlay: trocar o tipo de janela 2006 ----------
+          rx = re.compile(r"^([ \t]*)const/16 (v\d+), 0x7d6[ \t]*$", re.M)
+          total = 0
+          for f in glob.glob(os.path.join(sdir, "OverlayService*.smali")):
+              s = open(f, encoding="utf-8").read()
+              s2, n = rx.subn(lambda m: "%sinvoke-static {}, Lcom/calsto/statusbar/ics/Compat;->overlayType()I\n\n%smove-result %s" % (m.group(1), m.group(1), m.group(2)), s)
+              if n:
+                  open(f, "w", encoding="utf-8").write(s2)
+                  total += n
+          print("Tipo de janela 2006 trocado em", total, "lugar(es) (esperado: 6)")
+          if total == 0:
+              sys.exit("ERRO: constante 0x7d6 nao encontrada no OverlayService")
+
+          # ---------- 4) pedir a permissao de sobrepor ao abrir o app ----------
+          sp = os.path.join(sdir, "Setting.smali")
+          s = open(sp, encoding="utf-8").read()
+          m = re.search(r"\.method [^\n]* onCreate\(Landroid/os/Bundle;\)V.*?invoke-super \{p0, p1\}, L[^;]+;->onCreate\(Landroid/os/Bundle;\)V\n", s, re.S)
+          if not m:
+              sys.exit("ERRO: Setting.onCreate nao encontrado")
+          call = "\n    invoke-static {p0}, Lcom/calsto/statusbar/ics/Compat;->ensureOverlay(Landroid/content/Context;)V\n"
+          s = s[:m.end()] + call + s[m.end():]
+          open(sp, "w", encoding="utf-8").write(s)
+          print("Setting.onCreate: checagem da permissao de overlay adicionada")
+          PY
+
       - name: Mostrar manifesto final
         run: cat out/src/AndroidManifest.xml
 
