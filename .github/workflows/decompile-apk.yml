@@ -34,8 +34,15 @@ jobs:
       - name: Definir caminho do APK
         run: |
           APK="${{ github.event.inputs.apk_path }}"
-          if [ -z "$APK" ]; then APK="$(ls apk/*.apk | head -n1)"; fi
-          test -f "$APK" || { echo "APK não encontrado: $APK"; exit 1; }
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            APK="$(find . -type f -iname '*.apk' -not -path './.git/*' | head -n1)"
+          fi
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "Nenhum APK encontrado no repositório. Arquivos presentes:"
+            find . -type f -not -path './.git/*' | head -n 50
+            exit 1
+          fi
+          echo "Usando APK: $APK"
           echo "APK=$APK" >> "$GITHUB_ENV"
           sha256sum "$APK"
 
