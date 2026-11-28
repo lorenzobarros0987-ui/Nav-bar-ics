@@ -13,7 +13,8 @@ on:
         default: false
   push:
     paths:
-      - "apk/**.apk"
+      - "apk/**"
+      - ".github/workflows/decompile-apk.yml"
 
 env:
   APKTOOL_VERSION: "2.10.0"
