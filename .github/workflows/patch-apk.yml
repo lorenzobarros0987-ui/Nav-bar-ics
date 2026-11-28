@@ -506,8 +506,8 @@ jobs:
           t = open(op, encoding="utf-8").read()
           dpi_rx = re.compile(r"^([ \t]*)iget (v\d+), (v\d+), Landroid/util/DisplayMetrics;->densityDpi:I[ \t]*$", re.M)
           t, n_dpi = dpi_rx.subn(lambda m: m.group(0) + "\n\n%sinvoke-static {%s}, Lcom/calsto/statusbar/ics/Compat;->normDpi(I)I\n\n%smove-result %s" % (m.group(1), m.group(2), m.group(1), m.group(2)), t)
-          h_rx = re.compile(r"const/16 v3, 0x(?:13|19|26|32)(\s*\n)([ \t]*)const/16 v4, 0x7d6")
-          t, n_h = h_rx.subn(lambda m: "invoke-static {}, Lcom/calsto/statusbar/ics/Compat;->barHeight()I\n\n%smove-result v3%s%sconst/16 v4, 0x7d6" % (m.group(2), m.group(1), m.group(2)), t)
+          h_rx = re.compile(r"const/16 v3, 0x(?:13|19|26|32)((?:\s|\.line\s+\d+)*?)const/16 v4, 0x7d6")
+          t, n_h = h_rx.subn(lambda m: "invoke-static {}, Lcom/calsto/statusbar/ics/Compat;->barHeight()I\n\n    move-result v3" + m.group(1) + "const/16 v4, 0x7d6", t)
           print("densidade normalizada:", n_dpi, "| altura da barra:", n_h, "(esperado: 1 e 4)")
           if n_dpi != 1 or n_h != 4:
               sys.exit("ERRO: padrao de densidade nao encontrado no OverlayService.onCreate")
